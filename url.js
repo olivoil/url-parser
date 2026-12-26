@@ -19,8 +19,8 @@
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-var punycode = require('punycode');
-var tld = require('tldjs');
+var punycode = require('punycode/');
+var tld = require('tldts');
 
 exports.parse = urlParse;
 exports.resolve = urlResolve;
@@ -51,7 +51,6 @@ function Url() {
 // define these here so at least they only have to be
 // compiled once on the first module load.
 var protocolPattern = /^([a-z0-9.+-]+:)/i,
-    portPattern = /:[0-9]*$/,
 
     // RFC 2396: characters reserved for delimiting URLs.
     // We actually just auto-escape these.
@@ -67,7 +66,12 @@ var protocolPattern = /^([a-z0-9.+-]+:)/i,
     // are the ones that are *expected* to be seen, so we fast-path
     // them.
     nonHostChars = ['%', '/', '?', ';', '#'].concat(autoEscape),
+    specialNonHostChars = ['/', '?', ';', '#'].concat(autoEscape),
     hostEndingChars = ['/', '?', '#'],
+    specialHostEndingChars = ['/', '\\', '?', '#'],
+    forbiddenHostChars = /[\x00-\x20\x7f#%/:<>?@\[\\\]^|]/,
+    controlChars = /[\x00-\x1f\x7f]/,
+    idnaDotPattern = /[\u3002\uff0e\uff61]/g,
     hostnameMaxLen = 255,
     hostnamePartPattern = /^[a-z0-9A-Z_-]{0,63}$/,
     hostnamePartStart = /^([a-z0-9A-Z_-]{0,63})(.*)$/,
@@ -85,15 +89,35 @@ var protocolPattern = /^([a-z0-9.+-]+:)/i,
       'file': true,
       'file:': true
     },
+    // WHATWG URL Standard special schemes where '\' acts as '/'
+    // and hostnames undergo percent-decoding and IPv4 normalization.
+    specialProtocol = {
+      'http': true,
+      'https': true,
+      'ws': true,
+      'wss': true,
+      'ftp': true,
+      'file': true,
+      'http:': true,
+      'https:': true,
+      'ws:': true,
+      'wss:': true,
+      'ftp:': true,
+      'file:': true
+    },
     // protocols that always contain a // bit.
     slashedProtocol = {
       'http': true,
       'https': true,
+      'ws': true,
+      'wss': true,
       'ftp': true,
       'gopher': true,
       'file': true,
       'http:': true,
       'https:': true,
+      'ws:': true,
+      'wss:': true,
       'ftp:': true,
       'gopher:': true,
       'file:': true
@@ -134,35 +158,45 @@ Url.prototype.parse = function(url, parseQueryString, slashesDenoteHost) {
 
   var rest = url;
 
-  // trim before proceeding.
-  // This is to support parse stuff like "  http://foo.com  \n"
-  rest = rest.trim();
+  // Strip leading/trailing C0 control characters and whitespace (WHATWG URL §4.3).
+  rest = rest.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '').trim();
+
+  // Strip all ASCII tab (0x09), LF (0x0A), and CR (0x0D) from the input
+  // (WHATWG URL §4.3) so tabs/newlines cannot truncate or split hostnames.
+  rest = rest.replace(/[\t\r\n]/g, '');
 
   var proto = protocolPattern.exec(rest);
+  var lowerProto;
   if (proto) {
     proto = proto[0];
-    var lowerProto = proto.toLowerCase();
+    lowerProto = proto.toLowerCase();
     this.protocol = lowerProto;
     rest = rest.substr(proto.length);
   }
+
+  var isSpecialProto = !!(proto && specialProtocol[lowerProto]);
 
   // figure out if it's got a host
   // user@server is *always* interpreted as a hostname, and url
   // resolution will treat //foo/bar as host=foo,path=bar because that's
   // how the browser resolves relative URLs.
-  if (slashesDenoteHost || proto || rest.match(/^\/\/[^@\/]+@[^@\/]+/)) {
-    var slashes = rest.substr(0, 2) === '//';
-    if (slashes && !(proto && hostlessProtocol[proto])) {
+  if (slashesDenoteHost || proto || rest.match(/^\/\/[^@\/\\]+@[^@\/\\]+/)) {
+    var slashes = isSpecialProto ?
+        /^[\/\\]{2}/.test(rest) :
+        rest.substr(0, 2) === '//';
+    if (slashes && !(proto && hostlessProtocol[lowerProto])) {
       rest = rest.substr(2);
       this.slashes = true;
     }
   }
 
-  if (!hostlessProtocol[proto] &&
-      (slashes || (proto && !slashedProtocol[proto]))) {
+  var isSpecialAuthority = isSpecialProto || (!proto && slashes);
+
+  if (!hostlessProtocol[lowerProto] &&
+      (slashes || (proto && !slashedProtocol[lowerProto]))) {
 
     // there's a hostname.
-    // the first instance of /, ?, ;, or # ends the host.
+    // the first instance of /, ?, or # (and \ for special/slashed schemes) ends the host.
     //
     // If there is an @ in the hostname, then non-host chars *are* allowed
     // to the left of the last @ sign, unless some host-ending character
@@ -173,13 +207,11 @@ Url.prototype.parse = function(url, parseQueryString, slashesDenoteHost) {
     // http://a@b@c/ => user:a@b host:c
     // http://a@b?@c => user:a host:c path:/?@c
 
-    // v0.12 TODO(isaacs): This is not quite how Chrome does things.
-    // Review our test case against browsers more comprehensively.
-
     // find the first instance of any hostEndingChars
+    var endingChars = isSpecialAuthority ? specialHostEndingChars : hostEndingChars;
     var hostEnd = -1;
-    for (var i = 0; i < hostEndingChars.length; i++) {
-      var hec = rest.indexOf(hostEndingChars[i]);
+    for (var i = 0; i < endingChars.length; i++) {
+      var hec = rest.indexOf(endingChars[i]);
       if (hec !== -1 && (hostEnd === -1 || hec < hostEnd))
         hostEnd = hec;
     }
@@ -201,13 +233,18 @@ Url.prototype.parse = function(url, parseQueryString, slashesDenoteHost) {
     if (atSign !== -1) {
       auth = rest.slice(0, atSign);
       rest = rest.slice(atSign + 1);
-      this.auth = decodeURIComponent(auth);
+      try {
+        this.auth = decodeURIComponent(auth);
+      } catch (e) {
+        this.auth = auth;
+      }
     }
 
     // the host is the remaining to the left of the first non-host char
+    var hostStopChars = isSpecialAuthority ? specialNonHostChars : nonHostChars;
     hostEnd = -1;
-    for (var i = 0; i < nonHostChars.length; i++) {
-      var hec = rest.indexOf(nonHostChars[i]);
+    for (var i = 0; i < hostStopChars.length; i++) {
+      var hec = rest.indexOf(hostStopChars[i]);
       if (hec !== -1 && (hostEnd === -1 || hec < hostEnd))
         hostEnd = hec;
     }
@@ -218,7 +255,7 @@ Url.prototype.parse = function(url, parseQueryString, slashesDenoteHost) {
     this.host = rest.slice(0, hostEnd);
     rest = rest.slice(hostEnd);
 
-    // pull out port.
+    // pull out port (validates port syntax and 0-65535 range).
     this.parseHost();
 
     // we've indicated that there is a hostname,
@@ -230,8 +267,46 @@ Url.prototype.parse = function(url, parseQueryString, slashesDenoteHost) {
     var ipv6Hostname = this.hostname[0] === '[' &&
         this.hostname[this.hostname.length - 1] === ']';
 
-    // validate a little.
+    // Reject control characters in hostname (tabs/CR/LF were stripped above).
+    if (controlChars.test(this.hostname)) {
+      throw new TypeError('Invalid host: ' + this.hostname);
+    }
+
     if (!ipv6Hostname) {
+      if (this.hostname.indexOf('[') !== -1 || this.hostname.indexOf(']') !== -1) {
+        throw new TypeError('Invalid host: ' + this.hostname);
+      }
+
+      // For special/slashed authorities, percent-decode hostname before validation
+      // and reject forbidden host code points (WHATWG URL §3.5).
+      if (isSpecialAuthority && this.hostname.indexOf('%') !== -1) {
+        var decodedHost;
+        try {
+          decodedHost = decodeURIComponent(this.hostname);
+        } catch (e) {
+          throw new TypeError('Invalid host: ' + this.hostname);
+        }
+        if (forbiddenHostChars.test(decodedHost)) {
+          throw new TypeError('Invalid host: ' + this.hostname);
+        }
+        this.hostname = decodedHost;
+      }
+
+      // Normalize RFC 3490 / IDNA dot equivalents to ASCII '.'.
+      if (idnaDotPattern.test(this.hostname)) {
+        this.hostname = this.hostname.replace(idnaDotPattern, '.');
+      }
+    }
+
+    var isIPv4 = false;
+    if (!ipv6Hostname && isSpecialAuthority && this.hostname &&
+        endsInANumber(this.hostname)) {
+      this.hostname = parseIPv4(this.hostname);
+      isIPv4 = true;
+    }
+
+    // validate a little.
+    if (!ipv6Hostname && !isIPv4) {
       var hostparts = this.hostname.split(/\./);
       for (var i = 0, l = hostparts.length; i < l; i++) {
         var part = hostparts[i];
@@ -274,7 +349,7 @@ Url.prototype.parse = function(url, parseQueryString, slashesDenoteHost) {
       this.hostname = this.hostname.toLowerCase();
     }
 
-    if (!ipv6Hostname) {
+    if (!ipv6Hostname && !isIPv4) {
       // IDNA Support: Returns a puny coded representation of "domain".
       // It only converts the part of the domain name that
       // has non ASCII characters. I.e. it dosent matter if
@@ -300,6 +375,22 @@ Url.prototype.parse = function(url, parseQueryString, slashesDenoteHost) {
       this.hostname = this.hostname.substr(1, this.hostname.length - 2);
       if (rest[0] !== '/') {
         rest = '/' + rest;
+      }
+    }
+  }
+
+  // For special/slashed authorities, normalize '\' to '/' in the path portion
+  // (before '?' and '#'), matching WHATWG URL path parsing.
+  if (isSpecialAuthority && rest) {
+    var pathEnd = rest.length;
+    var qIdx = rest.indexOf('?');
+    var hIdx = rest.indexOf('#');
+    if (qIdx !== -1 && qIdx < pathEnd) pathEnd = qIdx;
+    if (hIdx !== -1 && hIdx < pathEnd) pathEnd = hIdx;
+    if (pathEnd > 0) {
+      var pathPart = rest.slice(0, pathEnd);
+      if (pathPart.indexOf('\\') !== -1) {
+        rest = pathPart.replace(/\\/g, '/') + rest.slice(pathEnd);
       }
     }
   }
@@ -716,30 +807,140 @@ Url.prototype.resolveObject = function(relative) {
 };
 
 Url.prototype.parseDomain = function(){
-  if (this.hostname && !domainlessProtocol[this.protocol]) {
-    var domain = tld.getDomain(this.hostname);
-    var subdomain = tld.getSubdomain(this.hostname);
+  if (this.hostname && !domainlessProtocol[this.protocol] &&
+      this.hostname.indexOf(':') === -1 &&
+      this.hostname.indexOf('..') === -1) {
+    var parsed = tld.parse(this.hostname, {
+      validateHostname: false,
+      allowPrivateDomains: true
+    });
 
-    this.domain = domain ? domain : null;
-    this.subdomain  = subdomain ? subdomain : null;
+    this.domain = (!parsed.isIp && parsed.domain) ? parsed.domain : null;
+    this.subdomain = (!parsed.isIp && parsed.subdomain) ? parsed.subdomain : null;
   } else {
     this.domain = null;
     this.subdomain = null;
   }
+};
+
+function parsePort(portStr) {
+  if (!/^[0-9]+$/.test(portStr)) {
+    throw new TypeError('Invalid port: ' + portStr);
+  }
+  var portNum = Number(portStr);
+  if (!isFinite(portNum) || portNum < 0 || portNum > 65535) {
+    throw new TypeError('Invalid port: ' + portStr);
+  }
+  return String(portNum);
 }
 
 Url.prototype.parseHost = function() {
   var host = this.host;
-  var port = portPattern.exec(host);
-  if (port) {
-    port = port[0];
-    if (port !== ':') {
-      this.port = port.substr(1);
+  if (!host) return;
+
+  if (host[0] === '[') {
+    var closeBracket = host.indexOf(']');
+    if (closeBracket === -1) {
+      throw new TypeError('Invalid host: ' + host);
     }
-    host = host.substr(0, host.length - port.length);
+    var after = host.slice(closeBracket + 1);
+    if (after) {
+      if (after[0] !== ':') {
+        throw new TypeError('Invalid host: ' + host);
+      }
+      var ipv6Port = after.slice(1);
+      if (ipv6Port !== '') {
+        this.port = parsePort(ipv6Port);
+      }
+    }
+    this.hostname = host.slice(0, closeBracket + 1);
+    return;
+  }
+
+  var colon = host.indexOf(':');
+  if (colon !== -1) {
+    var portStr = host.slice(colon + 1);
+    if (portStr !== '') {
+      this.port = parsePort(portStr);
+    }
+    host = host.slice(0, colon);
   }
   if (host) this.hostname = host;
 };
+
+// WHATWG URL Standard §3.5: IPv4 number parser.
+// Returns non-negative integer, or null on failure.
+function parseIPv4Number(input) {
+  if (input === '') return null;
+  var radix = 10;
+  if (input.length >= 2 && input[0] === '0' &&
+      (input[1] === 'x' || input[1] === 'X')) {
+    input = input.slice(2);
+    radix = 16;
+  } else if (input.length >= 2 && input[0] === '0') {
+    input = input.slice(1);
+    radix = 8;
+  }
+  if (input === '') return 0;
+  var pattern = radix === 16 ? /^[0-9a-fA-F]+$/ :
+                radix === 8  ? /^[0-7]+$/ :
+                               /^[0-9]+$/;
+  if (!pattern.test(input)) return null;
+  return parseInt(input, radix);
+}
+
+// WHATWG URL Standard §3.5: ends in a number checker.
+function endsInANumber(input) {
+  var parts = input.split('.');
+  if (parts[parts.length - 1] === '') {
+    if (parts.length === 1) return false;
+    parts.pop();
+  }
+  var last = parts[parts.length - 1];
+  if (last === '') return false;
+  if (/^[0-9]+$/.test(last)) return true;
+  if (/^0[xX][0-9a-fA-F]*$/.test(last)) return true;
+  return false;
+}
+
+// WHATWG URL Standard §3.5: IPv4 parser and serializer.
+function parseIPv4(input) {
+  var parts = input.split('.');
+  if (parts[parts.length - 1] === '') {
+    if (parts.length > 1) parts.pop();
+  }
+  if (parts.length > 4) {
+    throw new TypeError('Invalid IPv4 address: ' + input);
+  }
+  var numbers = [];
+  for (var i = 0; i < parts.length; i++) {
+    var n = parseIPv4Number(parts[i]);
+    if (n === null) {
+      throw new TypeError('Invalid IPv4 address: ' + input);
+    }
+    numbers.push(n);
+  }
+  for (var i = 0; i < numbers.length - 1; i++) {
+    if (numbers[i] > 255) {
+      throw new TypeError('Invalid IPv4 address: ' + input);
+    }
+  }
+  var lastNum = numbers[numbers.length - 1];
+  var maxLast = Math.pow(256, 5 - numbers.length);
+  if (lastNum >= maxLast) {
+    throw new TypeError('Invalid IPv4 address: ' + input);
+  }
+  var ipv4 = numbers.pop();
+  for (var i = 0; i < numbers.length; i++) {
+    ipv4 += numbers[i] * Math.pow(256, 3 - i);
+  }
+  var output = [];
+  for (var i = 0; i < 4; i++) {
+    output.unshift(String(ipv4 % 256));
+    ipv4 = Math.floor(ipv4 / 256);
+  }
+  return output.join('.');
+}
 
 function isString(arg) {
   return typeof arg === "string";
