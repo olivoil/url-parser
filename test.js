@@ -855,16 +855,16 @@ var parseTests = {
   'http://a\r" \t\n<\'b:b@c\r\nd/e?f':{
     protocol: 'http:',
     slashes: true,
-    auth: 'a\r" \t\n<\'b:b',
-    host: 'c',
+    auth: 'a" <\'b:b',
+    host: 'cd',
     port: null,
-    hostname: 'c',
+    hostname: 'cd',
     hash: null,
     search: '?f',
     query: 'f',
-    pathname: '%0D%0Ad/e',
-    path: '%0D%0Ad/e?f',
-    href: 'http://a%0D%22%20%09%0A%3C\'b:b@c/%0D%0Ad/e?f'
+    pathname: '/e',
+    path: '/e?f',
+    href: 'http://a%22%20%3C\'b:b@cd/e?f'
   }
 
 };
@@ -1556,5 +1556,239 @@ relativeTests2.forEach(function(relativeTest) {
     assert.equal(actual, expected,
                  'format(' + relativeTest[1] + ') == ' + expected +
                  '\nactual:' + actual);
+  });
+});
+
+// Security regression tests: WHATWG URL hostname-parsing differentials
+describe('WHATWG hostname-parsing differential hardening', function() {
+  describe('backslash in authority and scheme slashes', function() {
+    var backslashCases = [
+      {
+        input: 'https://evil.com\\@example.com/',
+        hostname: 'evil.com',
+        auth: null,
+        pathname: '/@example.com/',
+        domain: 'evil.com'
+      },
+      {
+        input: 'https://example.com\\@evil.com/',
+        hostname: 'example.com',
+        auth: null,
+        pathname: '/@evil.com/',
+        domain: 'example.com'
+      },
+      {
+        input: 'https://user:pass@evil.com\\@example.com/',
+        hostname: 'evil.com',
+        auth: 'user:pass',
+        pathname: '/@example.com/',
+        domain: 'evil.com'
+      },
+      {
+        input: 'https:\\\\evil.com/',
+        hostname: 'evil.com',
+        auth: null,
+        pathname: '/',
+        domain: 'evil.com'
+      },
+      {
+        input: 'https:/\\evil.com/',
+        hostname: 'evil.com',
+        auth: null,
+        pathname: '/',
+        domain: 'evil.com'
+      },
+      {
+        input: 'https:\\/evil.com/',
+        hostname: 'evil.com',
+        auth: null,
+        pathname: '/',
+        domain: 'evil.com'
+      },
+      {
+        input: 'ws://evil.com\\@example.com/socket',
+        hostname: 'evil.com',
+        auth: null,
+        pathname: '/@example.com/socket',
+        domain: 'evil.com'
+      },
+      {
+        input: 'https://evil.com\\foo\\bar?a=1',
+        hostname: 'evil.com',
+        auth: null,
+        pathname: '/foo/bar',
+        domain: 'evil.com'
+      }
+    ];
+
+    backslashCases.forEach(function(tc) {
+      it('agrees with WHATWG URL for ' + tc.input, function() {
+        var parsed = url.parse(tc.input);
+        assert.equal(parsed.hostname, tc.hostname);
+        assert.equal(parsed.auth, tc.auth);
+        assert.equal(parsed.pathname, tc.pathname);
+        assert.equal(parsed.domain, tc.domain);
+        if (typeof URL === 'function') {
+          assert.equal(parsed.hostname, new URL(tc.input).hostname);
+        }
+      });
+    });
+
+    it('handles protocol-relative URL with backslash when slashesDenoteHost is true', function() {
+      var parsed = url.parse('//evil.com\\@example.com/', false, true);
+      assert.equal(parsed.hostname, 'evil.com');
+      assert.equal(parsed.auth, null);
+      assert.equal(parsed.pathname, '/@example.com/');
+    });
+  });
+
+  describe('IPv4 normalization (hex, octal, decimal, shorthand)', function() {
+    var ipv4Cases = [
+      ['https://0x7f000001/', '127.0.0.1'],
+      ['https://0X7F000001/', '127.0.0.1'],
+      ['https://0177.0.0.1/', '127.0.0.1'],
+      ['https://0177.0000.0000.0001/', '127.0.0.1'],
+      ['https://2130706433/', '127.0.0.1'],
+      ['https://127.1/', '127.0.0.1'],
+      ['https://127.0.1/', '127.0.0.1'],
+      ['https://0x7f.1/', '127.0.0.1'],
+      ['https://0x7f.0.0.1/', '127.0.0.1'],
+      ['https://127.0.0.1./', '127.0.0.1'],
+      ['https://0x7f000001./', '127.0.0.1'],
+      ['https://0x/', '0.0.0.0'],
+      ['https://0/', '0.0.0.0'],
+      ['https://00/', '0.0.0.0'],
+      ['https://0xffffffff/', '255.255.255.255'],
+      ['https://0x' + new Array(66).join('0') + '7f000001/', '127.0.0.1'],
+      ['https://' + new Array(66).join('0') + '177.0.0.1/', '127.0.0.1'],
+      ['https://127\u30020\u30020\u30021/', '127.0.0.1'],
+      ['https://0x7f000001:8080/path', '127.0.0.1']
+    ];
+
+    ipv4Cases.forEach(function(tc) {
+      it('normalizes ' + tc[0] + ' to ' + tc[1], function() {
+        var parsed = url.parse(tc[0]);
+        assert.equal(parsed.hostname, tc[1]);
+        assert.equal(parsed.domain, null);
+        assert.equal(parsed.subdomain, null);
+        if (typeof URL === 'function') {
+          assert.equal(parsed.hostname, new URL(tc[0]).hostname);
+        }
+      });
+    });
+
+    var invalidIpv4Cases = [
+      'https://0x100000000/',
+      'https://256.0.0.1/',
+      'https://127.0.0.256/',
+      'https://0177.0.0.08/',
+      'https://1.2.3.4.5/',
+      'https://1.2..3/',
+      'https://foo.123/',
+      'https://foo.0x1/',
+      'https://08/',
+      'https://09/'
+    ];
+
+    invalidIpv4Cases.forEach(function(input) {
+      it('rejects invalid IPv4 ' + input, function() {
+        assert.throws(function() { url.parse(input); }, TypeError);
+      });
+    });
+  });
+
+  describe('port validation', function() {
+    it('accepts valid boundary ports and normalizes leading zeros', function() {
+      assert.equal(url.parse('https://example.com:0/').port, '0');
+      assert.equal(url.parse('https://example.com:65535/').port, '65535');
+      assert.equal(url.parse('https://example.com:0008080/').port, '8080');
+      assert.equal(url.parse('https://example.com:0000/').port, '0');
+      assert.equal(url.parse('https://[::1]:65535/').port, '65535');
+    });
+
+    var invalidPorts = [
+      'https://example.com:99999/',
+      'https://example.com:65536/',
+      'https://example.com:999999999999999999999/',
+      'https://example.com:abc/',
+      'https://example.com:-1/',
+      'https://example.com:80:80/',
+      'https://example.com:80abc/',
+      'https://[::1]:99999/',
+      'https://[::1]:abc/',
+      'https://[::1]foo/',
+      'https://[::1/'
+    ];
+
+    invalidPorts.forEach(function(input) {
+      it('rejects invalid port in ' + input, function() {
+        assert.throws(function() { url.parse(input); }, TypeError);
+      });
+    });
+  });
+
+  describe('tab, newline, and control characters in host', function() {
+    var tabNewlineCases = [
+      ['https://exa\tmple.com/', 'example.com'],
+      ['https://exa\nmple.com/', 'example.com'],
+      ['https://exa\rmple.com/', 'example.com'],
+      ['ht\ttps://example.com/', 'example.com'],
+      ['https://evil.com\t@example.com/', 'example.com'],
+      ['https://0x7f\t000001/', '127.0.0.1'],
+      ['https://evil.com\t\\@example.com/', 'evil.com']
+    ];
+
+    tabNewlineCases.forEach(function(tc) {
+      it('strips ASCII tab/CR/LF in ' + JSON.stringify(tc[0]), function() {
+        var parsed = url.parse(tc[0]);
+        assert.equal(parsed.hostname, tc[1]);
+        if (typeof URL === 'function') {
+          assert.equal(parsed.hostname, new URL(tc[0]).hostname);
+        }
+      });
+    });
+
+    var controlCharCases = [
+      'https://exa\x00mple.com/',
+      'https://example.com\x1f.evil.com/',
+      'https://example.com\x7f.evil.com/'
+    ];
+
+    controlCharCases.forEach(function(input) {
+      it('rejects control character in host ' + JSON.stringify(input), function() {
+        assert.throws(function() { url.parse(input); }, TypeError);
+      });
+    });
+  });
+
+  describe('percent-encoded hostnames and uppercase hostless schemes', function() {
+    it('percent-decodes special-scheme hostnames to match WHATWG URL', function() {
+      assert.equal(url.parse('https://example.com%2eevil.com/').hostname, 'example.com.evil.com');
+      assert.equal(url.parse('https://%65xample.com/').hostname, 'example.com');
+      assert.equal(url.parse('https://%31%32%37.0.0.1/').hostname, '127.0.0.1');
+      assert.equal(url.parse('https://%30%78%37%66%30%30%30%30%30%31/').hostname, '127.0.0.1');
+    });
+
+    var forbiddenPercentHosts = [
+      'https://example.com%2fevil.com/',
+      'https://exa%00mple.com/',
+      'https://example.com%3a80/',
+      'https://example.com%20evil.com/',
+      'https://example.com%09evil.com/',
+      'https://example.com%zz/'
+    ];
+
+    forbiddenPercentHosts.forEach(function(input) {
+      it('rejects forbidden percent-encoded host ' + input, function() {
+        assert.throws(function() { url.parse(input); }, TypeError);
+      });
+    });
+
+    it('keeps uppercase JAVASCRIPT: hostless', function() {
+      var parsed = url.parse('JAVASCRIPT://evil.com/script.js');
+      assert.equal(parsed.protocol, 'javascript:');
+      assert.equal(parsed.hostname, null);
+      assert.equal(parsed.domain, null);
+    });
   });
 });
